@@ -22,6 +22,7 @@ alter table public.messages enable row level security;
 create policy "read" on public.messages for select to anon using (true);
 create policy "send" on public.messages for insert to anon with check (sender in ('Straw','Ram'));
 create policy "react" on public.messages for update to anon using (true) with check (true);
+create policy "delete" on public.messages for delete to anon using (true);
 alter publication supabase_realtime add table public.messages;
 
 create table public.reads(
@@ -37,7 +38,7 @@ insert into storage.buckets(id,name,public) values('attachments','attachments',f
 create policy "files read" on storage.objects for select to anon using (bucket_id='attachments');
 create policy "files upload" on storage.objects for insert to anon with check (bucket_id='attachments');
 grant usage on schema public to anon, authenticated;
-grant select, insert, update on public.messages to anon, authenticated;
+grant select, insert, update, delete on public.messages to anon, authenticated;
 grant select, insert, update on public.reads to anon, authenticated;
 grant usage on schema storage to anon, authenticated;
 grant select, insert on storage.objects to anon, authenticated;
@@ -338,6 +339,7 @@ async function enter(u) {
   loadReads(); markRead();
   db.channel("sastaig").on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, p => { render(p.new); if (initialLoadDone && !document.hidden) markRead(); })
     .on("postgres_changes", { event: "UPDATE", schema: "public", table: "messages" }, p => applyUpdate(p.new))
+    .on("postgres_changes", { event: "DELETE", schema: "public", table: "messages" }, p => removeMessage(p.old.id))
     .subscribe(s => { if (s === "CHANNEL_ERROR") toast("Live sync interrupted. Reconnecting…"); });
   db.channel("sastaig-reads").on("postgres_changes", { event: "*", schema: "public", table: "reads" }, p => { if (p.new) { reads[p.new.sender] = p.new.last_read_at; updateSeenLabel(); } }).subscribe();
 }
@@ -440,6 +442,21 @@ function applyUpdate(m) {
   const row = rowsById.get(m.id);
   if (row) buildReactBadge(row, m);
 }
+function removeMessage(id) {
+  const row = rowsById.get(id); if (row) row.remove();
+  rowsById.delete(id); msgCache.delete(id); seen.delete(id);
+  if (id === lastMineId) {
+    lastMineId = null;
+    for (const [k, v] of [...msgCache.entries()].reverse()) { if (v.sender === me) { lastMineId = k; break; } }
+    updateSeenLabel();
+  }
+}
+async function deleteMessage(id) {
+  if (!confirm("Delete this message for both of you?")) return;
+  const { error } = await db.from("messages").delete().eq("id", id);
+  if (error) { toast("Delete error: " + (error.message || JSON.stringify(error)), true); return; }
+  removeMessage(id);
+}
 $("#lb").onclick = () => { $("#lb").hidden = true; };
 
 /* ---------- reply / react gestures ---------- */
@@ -473,6 +490,13 @@ function openActionBar(id, anchor) {
   rb.onclick = () => { startReply(id); closeAbar(); };
   abar.append(rb); const sep = el("div", "sep"); abar.append(sep);
   QUICK.forEach(k => { const btn = document.createElement("button"); btn.innerHTML = S[k]; btn.onclick = () => { setReaction(id, k); closeAbar(); }; abar.append(btn); });
+  const mm = msgCache.get(id);
+  if (mm && mm.sender === me) {
+    const sep2 = el("div", "sep"); abar.append(sep2);
+    const db2 = document.createElement("button"); db2.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13a2 2 0 002 2h6a2 2 0 002-2l1-13"/></svg>';
+    db2.onclick = () => { closeAbar(); deleteMessage(id); };
+    abar.append(db2);
+  }
   abar.classList.add("on");
   const w = Math.min(innerWidth - 16, abar.scrollWidth || 280);
   let left = rct.left + rct.width / 2 - w / 2; left = Math.max(8, Math.min(left, innerWidth - w - 8));
